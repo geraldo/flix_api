@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Environmental Sensor Dashboard</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --danger: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      gap: 10px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-start;
+      background: var(--card);
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 210px;
+      flex: 1;
+    }
+    .group-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    select {
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+      background: #fff;
+    }
+    #puntosSelect {
+      height: 76px;
+    }
+    .filter-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 400;
+      text-transform: none;
+      color: var(--muted);
+      margin-top: 2px;
+      cursor: pointer;
+    }
+    .status-badge {
+      font-size: 12px;
+      color: var(--muted);
+      align-self: center;
+      margin-left: auto;
+      max-width: 320px;
+      word-break: break-word;
+    }
+    .status-badge.error {
+      color: var(--danger);
+      font-weight: 600;
+    }
+    #chart {
+      flex: 1;
+      min-height: 380px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="control-group">
+      <label class="group-label" for="puntosSelect">Sensors (Ctrl/Cmd+Click for multi-select)</label>
+      <select id="puntosSelect" multiple></select>
+      <label class="filter-row" for="onlyWithSamples">
+        <input type="checkbox" id="onlyWithSamples" checked />
+        Only list sensors with water samples
+      </label>
+    </div>
+
+    <div class="control-group">
+      <label class="group-label" for="paramSelect">Parameter (tipo_analisis_agua)</label>
+      <select id="paramSelect"></select>
+      <label class="filter-row" for="logScaleToggle">
+        <input type="checkbox" id="logScaleToggle" />
+        Logarithmic Y-axis (useful when values ≫ VGNR/VGI)
+      </label>
+    </div>
+
+    <div class="status-badge" id="statusText">Loading metadata...</div>
+  </div>
+
+  <div id="chart"></div>
+
+  <script>
+    const puntosSelect = document.getElementById("puntosSelect");
+    const paramSelect = document.getElementById("paramSelect");
+    const onlyWithSamplesCheckbox = document.getElementById("onlyWithSamples");
+    const logScaleToggle = document.getElementById("logScaleToggle");
+    const statusText = document.getElementById("statusText");
+
+    let selectedPuntos = [];
+    let lastRows = [];
+
+    function setStatus(msg, isError = false) {
+      if (!statusText) return;
+      statusText.textContent = msg;
+      statusText.classList.toggle("error", isError);
+    }
+
+    async function fetchJson(url) {
+      const res = await fetch(url);
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`HTTP ${res.status} on ${url}: ${text.slice(0, 140)}`);
+      }
+      return res.json();
+    }
+
+    async function loadPuntosList(preserveSelection = false) {
+      const onlySamples = onlyWithSamplesCheckbox ? onlyWithSamplesCheckbox.checked : false;
+      const puntos = await fetchJson(`api/puntos?only_with_samples=${onlySamples}`);
+
+      puntosSelect.innerHTML = puntos
+        .map(p => `<option value="${p.punto_investigacion}">${p.punto_investigacion} (${p.num_muestras ?? 0} samples)</option>`)
+        .join("");
+
+      if (preserveSelection && selectedPuntos.length) {
+        const set = new Set(selectedPuntos);
+        Array.from(puntosSelect.options).forEach(opt => {
+          opt.selected = set.has(opt.value);
+        });
+      } else if (puntos.length > 0) {
+        puntosSelect.options[0].selected = true;
+        selectedPuntos = [puntos[0].punto_investigacion];
+      }
+    }
+
+    async function initDashboard() {
+      try {
+        if (typeof Plotly === "undefined") {
+          throw new Error("Plotly.js failed to load from CDN (check internet connection).");
+        }
+
+        const [_, params] = await Promise.all([
+          loadPuntosList(false),
+          fetchJson("api/parametros")
+        ]);
+
+        // Group parameters by familia using <optgroup>
+        const byFamily = {};
+        params.forEach(p => {
+          const fam = p.familia || "Otros";
+          if (!byFamily[fam]) byFamily[fam] = [];
+          byFamily[fam].push(p);
+        });
+
+        paramSelect.innerHTML = Object.entries(byFamily)
+          .map(([fam, items]) => {
+            const opts = items.map(p => {
+              const unit = p.unidades ? ` (${p.unidades})` : "";
+              return `<option value="${p.id}">${p.parametro}${unit}</option>`;
+            }).join("");
+            return `<optgroup label="${fam}">${opts}</optgroup>`;
+          })
+          .join("");
+
+        setStatus("Ready");
+        await refreshChart();
+      } catch (err) {
+        setStatus(err.message, true);
+        console.error(err);
+      }
+    }
+
+    if (onlyWithSamplesCheckbox) {
+      onlyWithSamplesCheckbox.addEventListener("change", async () => {
+        try {
+          await loadPuntosList(true);
+          selectedPuntos = Array.from(puntosSelect.selectedOptions).map(o => o.value);
+          await refreshChart();
+        } catch (err) {
+          setStatus(err.message, true);
+        }
+      });
+    }
+
+    if (logScaleToggle) {
+      logScaleToggle.addEventListener("change", () => {
+        if (lastRows.length) {
+          renderPlot(lastRows);
+        }
+      });
+    }
+
+    puntosSelect.addEventListener("change", () => {
+      selectedPuntos = Array.from(puntosSelect.selectedOptions).map(o => o.value);
+      refreshChart();
+
+      // Send selection back to PyQGIS without triggering main-frame navigation
+      console.info("__QGIS_SELECT__:" + JSON.stringify(selectedPuntos));
+    });
+
+    // Bridge function called from PyQGIS QWebEngineView on layer.selectionChanged
+    window.updateSelectedSensors = async function (puntosArray) {
+      selectedPuntos = Array.isArray(puntosArray) ? puntosArray : [];
+      if (onlyWithSamplesCheckbox && onlyWithSamplesCheckbox.checked) {
+        onlyWithSamplesCheckbox.checked = false;
+        await loadPuntosList(true);
+      } else {
+        const set = new Set(selectedPuntos);
+        let firstSelected = null;
+        Array.from(puntosSelect.options).forEach(opt => {
+          opt.selected = set.has(opt.value);
+          if (opt.selected && !firstSelected) firstSelected = opt;
+        });
+        if (firstSelected) {
+          firstSelected.scrollIntoView({ block: "nearest" });
+        }
+      }
+      await refreshChart();
+    };
+
+    async function refreshChart() {
+      const paramId = paramSelect.value;
+      if (!selectedPuntos.length || !paramId) {
+        lastRows = [];
+        if (typeof Plotly !== "undefined") Plotly.purge("chart");
+        setStatus("Select at least one sensor");
+        return;
+      }
+
+      try {
+        const params = new URLSearchParams();
+        selectedPuntos.forEach(p => params.append("puntos", p));
+        params.append("parametro_id", paramId);
+
+        setStatus(`Loading ${selectedPuntos.length} sensor(s)...`);
+        const rows = await fetchJson(`api/series?${params.toString()}`);
+        lastRows = rows;
+
+        if (!rows.length) {
+          Plotly.purge("chart");
+          setStatus("No measurements found for current sensor/parameter combination");
+          return;
+        }
+
+        setStatus(`Showing ${rows.length} sample date(s)`);
+        renderPlot(rows);
+      } catch (err) {
+        setStatus(err.message, true);
+        console.error(err);
+      }
+    }
+
+    function renderPlot(rows) {
+      const grouped = {};
+      rows.forEach(r => {
+        if (!grouped[r.punto]) grouped[r.punto] = [];
+        grouped[r.punto].push(r);
+      });
+
+      const meta = rows[0];
+      const unitLabel = meta.unidades
+        ? `${meta.nombre_parametro} (${meta.unidades})`
+        : (meta.nombre_parametro || "Concentration");
+      const useLog = logScaleToggle ? logScaleToggle.checked : false;
+
+      const traces = [];
+      Object.entries(grouped).forEach(([punto, items]) => {
+        const chemItems = items.filter(i => i.valor !== null && (!useLog || i.valor > 0));
+        const levelItems = items.filter(i => i.nivelagua !== null);
+
+        // Top subplot: chemical parameter concentration
+        traces.push({
+          x: chemItems.map(i => i.fecha),
+          y: chemItems.map(i => i.valor),
+          text: chemItems.map(i => `Raw result: ${i.valor_texto ?? i.valor}`),
+          name: `${punto} · ${meta.nombre_parametro}`,
+          legendgroup: punto,
+          type: "scatter",
+          mode: "lines+markers",
+          marker: { size: 7 },
+          xaxis: "x",
+          yaxis: "y"
+        });
+
+        // Bottom subplot: piezometric water level (nivelagua)
+        traces.push({
+          x: levelItems.map(i => i.fecha),
+          y: levelItems.map(i => i.nivelagua),
+          name: `${punto} · Nivel Agua (m)`,
+          legendgroup: punto,
+          type: "scatter",
+          mode: "lines+markers",
+          marker: { size: 6, symbol: "diamond" },
+          line: { dash: "dot" },
+          xaxis: "x",
+          yaxis: "y2"
+        });
+      });
+
+      const shapes = [];
+      const annotations = [];
+      if (meta.vgnr !== null && meta.vgnr !== undefined && (!useLog || meta.vgnr > 0)) {
+        shapes.push({
+          type: "line",
+          xref: "paper", x0: 0, x1: 1,
+          yref: "y", y0: meta.vgnr, y1: meta.vgnr,
+          line: { color: "#f59e0b", width: 2, dash: "dash" }
+        });
+        annotations.push({
+          xref: "paper", x: 1, yref: "y",
+          y: useLog ? Math.log10(meta.vgnr) : meta.vgnr,
+          text: `VGNR (${meta.vgnr})`, showarrow: false,
+          xanchor: "right", yanchor: "bottom",
+          font: { color: "#b45309", size: 11 }
+        });
+      }
+      if (meta.vgi !== null && meta.vgi !== undefined && (!useLog || meta.vgi > 0)) {
+        shapes.push({
+          type: "line",
+          xref: "paper", x0: 0, x1: 1,
+          yref: "y", y0: meta.vgi, y1: meta.vgi,
+          line: { color: "#ef4444", width: 2, dash: "dash" }
+        });
+        annotations.push({
+          xref: "paper", x: 1, yref: "y",
+          y: useLog ? Math.log10(meta.vgi) : meta.vgi,
+          text: `VGI (${meta.vgi})`, showarrow: false,
+          xanchor: "right", yanchor: "bottom",
+          font: { color: "#b91c1c", size: 11 }
+        });
+      }
+
+      const layout = {
+        margin: { t: 30, r: 24, b: 42, l: 68 },
+        hovermode: "x unified",
+        legend: { orientation: "h", y: 1.09 },
+        xaxis: { title: "Fecha", type: "date", anchor: "y2" },
+        yaxis: {
+          title: unitLabel,
+          type: useLog ? "log" : "linear",
+          domain: [0.40, 1]
+        },
+        yaxis2: {
+          title: "Nivel Agua",
+          domain: [0, 0.28],
+          autorange: "reversed"
+        },
+        shapes,
+        annotations
+      };
+
+      Plotly.react("chart", traces, layout, { responsive: true, displaylogo: false });
+    }
+
+    initDashboard();
+  </script>
+</body>
+</html>
