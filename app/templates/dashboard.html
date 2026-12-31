@@ -17,31 +17,31 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 12px;
+      padding: 10px;
       font-family: system-ui, -apple-system, sans-serif;
       background: var(--bg);
       color: var(--text);
       display: flex;
       flex-direction: column;
-      height: 100vh;
+      min-height: 100vh;
       gap: 10px;
+      overflow-y: auto;
     }
-    .toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      align-items: flex-start;
+    .panel {
       background: var(--card);
       padding: 10px 12px;
       border: 1px solid var(--border);
       border-radius: 8px;
-    }
-    .control-group {
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      min-width: 210px;
-      flex: 1;
+      gap: 6px;
+    }
+    .panel-header-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
     .group-label {
       font-size: 11px;
@@ -50,6 +50,7 @@
       color: var(--muted);
     }
     select {
+      width: 100%;
       padding: 6px 8px;
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -57,7 +58,7 @@
       background: #fff;
     }
     #puntosSelect {
-      height: 76px;
+      height: 82px;
     }
     .filter-row {
       display: flex;
@@ -65,56 +66,64 @@
       gap: 6px;
       font-size: 12px;
       font-weight: 400;
-      text-transform: none;
       color: var(--muted);
-      margin-top: 2px;
       cursor: pointer;
     }
     .status-badge {
       font-size: 12px;
       color: var(--muted);
-      align-self: center;
-      margin-left: auto;
-      max-width: 320px;
       word-break: break-word;
     }
     .status-badge.error {
       color: var(--danger);
       font-weight: 600;
     }
-    #chart {
-      flex: 1;
-      min-height: 380px;
+    .chart-card {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 8px;
+      width: 100%;
+    }
+    #levelChart {
+      height: 220px;
+      min-height: 190px;
+    }
+    #paramChart {
+      flex: 1;
+      height: 300px;
+      min-height: 250px;
     }
   </style>
 </head>
 <body>
-  <div class="toolbar">
-    <div class="control-group">
-      <label class="group-label" for="puntosSelect">Sensors (Ctrl/Cmd+Click for multi-select)</label>
-      <select id="puntosSelect" multiple></select>
-      <label class="filter-row" for="onlyWithSamples">
-        <input type="checkbox" id="onlyWithSamples" checked />
-        Only list sensors with water samples
-      </label>
-    </div>
-
-    <div class="control-group">
-      <label class="group-label" for="paramSelect">Parameter (tipo_analisis_agua)</label>
-      <select id="paramSelect"></select>
-      <label class="filter-row" for="logScaleToggle">
-        <input type="checkbox" id="logScaleToggle" />
-        Logarithmic Y-axis (useful when values ≫ VGNR/VGI)
-      </label>
-    </div>
-
-    <div class="status-badge" id="statusText">Loading metadata...</div>
+  <!-- 1. SENSOR SELECTION -->
+  <div class="panel">
+    <label class="group-label" for="puntosSelect">Sensors (Ctrl/Cmd+Click for multi-select)</label>
+    <select id="puntosSelect" multiple></select>
+    <label class="filter-row" for="onlyWithSamples">
+      <input type="checkbox" id="onlyWithSamples" checked />
+      Only list sensors with water samples
+    </label>
   </div>
 
-  <div id="chart"></div>
+  <!-- 2. NIVEL AGUA DIAGRAM -->
+  <div id="levelChart" class="chart-card"></div>
+
+  <!-- 3. PARAMETER SELECTOR -->
+  <div class="panel">
+    <div class="panel-header-row">
+      <label class="group-label" for="paramSelect">Parameter (tipo_analisis_agua)</label>
+      <div class="status-badge" id="statusText">Loading metadata...</div>
+    </div>
+    <select id="paramSelect"></select>
+    <label class="filter-row" for="logScaleToggle">
+      <input type="checkbox" id="logScaleToggle" />
+      Logarithmic Y-axis (useful when values ≫ VGNR/VGI)
+    </label>
+  </div>
+
+  <!-- 4. PARAMETER VALUE DIAGRAM -->
+  <div id="paramChart" class="chart-card"></div>
 
   <script>
     const puntosSelect = document.getElementById("puntosSelect");
@@ -122,9 +131,17 @@
     const onlyWithSamplesCheckbox = document.getElementById("onlyWithSamples");
     const logScaleToggle = document.getElementById("logScaleToggle");
     const statusText = document.getElementById("statusText");
+    const levelChartEl = document.getElementById("levelChart");
+    const paramChartEl = document.getElementById("paramChart");
+
+    const PALETTE = [
+      "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+      "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"
+    ];
 
     let selectedPuntos = [];
     let lastRows = [];
+    let syncingZoom = false;
 
     function setStatus(msg, isError = false) {
       if (!statusText) return;
@@ -171,7 +188,6 @@
           fetchJson("api/parametros")
         ]);
 
-        // Group parameters by familia using <optgroup>
         const byFamily = {};
         params.forEach(p => {
           const fam = p.familia || "Otros";
@@ -189,8 +205,16 @@
           })
           .join("");
 
+        // Default to Mercurio
+        const mercurioParam = params.find(
+          p => (p.parametro && p.parametro.toLowerCase().includes("mercurio")) || p.id === 1
+        );
+        if (mercurioParam) {
+          paramSelect.value = String(mercurioParam.id);
+        }
+
         setStatus("Ready");
-        await refreshChart();
+        await refreshCharts();
       } catch (err) {
         setStatus(err.message, true);
         console.error(err);
@@ -202,7 +226,7 @@
         try {
           await loadPuntosList(true);
           selectedPuntos = Array.from(puntosSelect.selectedOptions).map(o => o.value);
-          await refreshChart();
+          await refreshCharts();
         } catch (err) {
           setStatus(err.message, true);
         }
@@ -212,18 +236,20 @@
     if (logScaleToggle) {
       logScaleToggle.addEventListener("change", () => {
         if (lastRows.length) {
-          renderPlot(lastRows);
+          renderParamPlot(lastRows, getSharedDateRange(lastRows));
         }
       });
     }
 
     puntosSelect.addEventListener("change", () => {
       selectedPuntos = Array.from(puntosSelect.selectedOptions).map(o => o.value);
-      refreshChart();
+      refreshCharts();
 
       // Send selection back to PyQGIS without triggering main-frame navigation
       console.info("__QGIS_SELECT__:" + JSON.stringify(selectedPuntos));
     });
+
+    paramSelect.addEventListener("change", refreshCharts);
 
     // Bridge function called from PyQGIS QWebEngineView on layer.selectionChanged
     window.updateSelectedSensors = async function (puntosArray) {
@@ -242,14 +268,17 @@
           firstSelected.scrollIntoView({ block: "nearest" });
         }
       }
-      await refreshChart();
+      await refreshCharts();
     };
 
-    async function refreshChart() {
+    async function refreshCharts() {
       const paramId = paramSelect.value;
       if (!selectedPuntos.length || !paramId) {
         lastRows = [];
-        if (typeof Plotly !== "undefined") Plotly.purge("chart");
+        if (typeof Plotly !== "undefined") {
+          Plotly.purge("levelChart");
+          Plotly.purge("paramChart");
+        }
         setStatus("Select at least one sensor");
         return;
       }
@@ -264,63 +293,127 @@
         lastRows = rows;
 
         if (!rows.length) {
-          Plotly.purge("chart");
-          setStatus("No measurements found for current sensor/parameter combination");
+          Plotly.purge("levelChart");
+          Plotly.purge("paramChart");
+          setStatus("No measurements found for current selection");
           return;
         }
 
         setStatus(`Showing ${rows.length} sample date(s)`);
-        renderPlot(rows);
+        const dateRange = getSharedDateRange(rows);
+        renderLevelPlot(rows, dateRange);
+        renderParamPlot(rows, dateRange);
       } catch (err) {
         setStatus(err.message, true);
         console.error(err);
       }
     }
 
-    function renderPlot(rows) {
+    function getSharedDateRange(rows) {
+      const timestamps = rows
+        .map(r => Date.parse(r.fecha))
+        .filter(t => !Number.isNaN(t));
+      if (!timestamps.length) return undefined;
+
+      const minT = Math.min(...timestamps);
+      const maxT = Math.max(...timestamps);
+      // Pad 5% (or 15 days if single sample date) so markers don't clip against chart edges
+      const span = maxT - minT;
+      const pad = span > 0 ? span * 0.05 : 15 * 24 * 3600 * 1000;
+      return [new Date(minT - pad).toISOString(), new Date(maxT + pad).toISOString()];
+    }
+
+    function groupBySensor(rows) {
       const grouped = {};
       rows.forEach(r => {
         if (!grouped[r.punto]) grouped[r.punto] = [];
         grouped[r.punto].push(r);
       });
+      return grouped;
+    }
 
+    function syncXZoom(sourceEl, targetId) {
+      if (sourceEl._zoomBound) return;
+      sourceEl._zoomBound = true;
+      sourceEl.on("plotly_relayout", ev => {
+        if (syncingZoom) return;
+        const targetEl = document.getElementById(targetId);
+        if (!targetEl || !targetEl.data) return;
+
+        let update = null;
+        if (ev["xaxis.range[0]"] !== undefined && ev["xaxis.range[1]"] !== undefined) {
+          update = { "xaxis.range": [ev["xaxis.range[0]"], ev["xaxis.range[1]"]] };
+        } else if (ev["xaxis.autorange"] === true) {
+          const range = getSharedDateRange(lastRows);
+          update = range ? { "xaxis.range": range } : { "xaxis.autorange": true };
+        }
+        if (update) {
+          syncingZoom = true;
+          Plotly.relayout(targetEl, update).finally(() => { syncingZoom = false; });
+        }
+      });
+    }
+
+    function renderLevelPlot(rows, dateRange) {
+      const grouped = groupBySensor(rows);
+      const traces = [];
+
+      Object.entries(grouped).forEach(([punto, items], idx) => {
+        const color = PALETTE[idx % PALETTE.length];
+        const levelItems = items.filter(i => i.nivelagua !== null);
+        traces.push({
+          x: levelItems.map(i => i.fecha),
+          y: levelItems.map(i => i.nivelagua),
+          name: `${punto} · Nivel Agua`,
+          type: "scatter",
+          mode: "lines+markers",
+          marker: { size: 6, symbol: "diamond", color },
+          line: { dash: "dot", color }
+        });
+      });
+
+      const layout = {
+        margin: { t: 28, r: 18, b: 34, l: 58 },
+        hovermode: "x unified",
+        legend: { orientation: "h", y: 1.16, font: { size: 11 } },
+        xaxis: {
+          type: "date",
+          range: dateRange,
+          tickfont: { size: 11 }
+        },
+        yaxis: {
+          title: "Nivel Agua (m)",
+          autorange: "reversed",
+          titlefont: { size: 12 }
+        }
+      };
+
+      Plotly.react("levelChart", traces, layout, { responsive: true, displaylogo: false });
+      syncXZoom(levelChartEl, "paramChart");
+    }
+
+    function renderParamPlot(rows, dateRange) {
+      const grouped = groupBySensor(rows);
       const meta = rows[0];
+      const selectedText = paramSelect.options[paramSelect.selectedIndex]?.text || "Concentration";
       const unitLabel = meta.unidades
         ? `${meta.nombre_parametro} (${meta.unidades})`
-        : (meta.nombre_parametro || "Concentration");
+        : (meta.nombre_parametro || selectedText);
       const useLog = logScaleToggle ? logScaleToggle.checked : false;
 
       const traces = [];
-      Object.entries(grouped).forEach(([punto, items]) => {
+      Object.entries(grouped).forEach(([punto, items], idx) => {
+        const color = PALETTE[idx % PALETTE.length];
         const chemItems = items.filter(i => i.valor !== null && (!useLog || i.valor > 0));
-        const levelItems = items.filter(i => i.nivelagua !== null);
-
-        // Top subplot: chemical parameter concentration
         traces.push({
           x: chemItems.map(i => i.fecha),
           y: chemItems.map(i => i.valor),
           text: chemItems.map(i => `Raw result: ${i.valor_texto ?? i.valor}`),
-          name: `${punto} · ${meta.nombre_parametro}`,
-          legendgroup: punto,
+          name: `${punto} · ${meta.nombre_parametro || selectedText}`,
           type: "scatter",
           mode: "lines+markers",
-          marker: { size: 7 },
-          xaxis: "x",
-          yaxis: "y"
-        });
-
-        // Bottom subplot: piezometric water level (nivelagua)
-        traces.push({
-          x: levelItems.map(i => i.fecha),
-          y: levelItems.map(i => i.nivelagua),
-          name: `${punto} · Nivel Agua (m)`,
-          legendgroup: punto,
-          type: "scatter",
-          mode: "lines+markers",
-          marker: { size: 6, symbol: "diamond" },
-          line: { dash: "dot" },
-          xaxis: "x",
-          yaxis: "y2"
+          marker: { size: 7, color },
+          line: { color }
         });
       });
 
@@ -358,25 +451,26 @@
       }
 
       const layout = {
-        margin: { t: 30, r: 24, b: 42, l: 68 },
+        margin: { t: 28, r: 18, b: 40, l: 58 },
         hovermode: "x unified",
-        legend: { orientation: "h", y: 1.09 },
-        xaxis: { title: "Fecha", type: "date", anchor: "y2" },
+        legend: { orientation: "h", y: 1.13, font: { size: 11 } },
+        xaxis: {
+          title: "Fecha",
+          type: "date",
+          range: dateRange,
+          tickfont: { size: 11 }
+        },
         yaxis: {
           title: unitLabel,
           type: useLog ? "log" : "linear",
-          domain: [0.40, 1]
-        },
-        yaxis2: {
-          title: "Nivel Agua",
-          domain: [0, 0.28],
-          autorange: "reversed"
+          titlefont: { size: 12 }
         },
         shapes,
         annotations
       };
 
-      Plotly.react("chart", traces, layout, { responsive: true, displaylogo: false });
+      Plotly.react("paramChart", traces, layout, { responsive: true, displaylogo: false });
+      syncXZoom(paramChartEl, "levelChart");
     }
 
     initDashboard();
